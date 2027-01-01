@@ -69,9 +69,12 @@ def calibrate_confidence(findings: list[DetectorResult]) -> list[DetectorResult]
         ):
             finding.confidence = Confidence.MEDIUM
             continue
-        # Compiler checker: version advisories are high-confidence; missing/unparseable pragma is low.
+        # Preserve the distinction between a declared exact pin and a possible
+        # exposure in an admitted range; neither proves the deployed compiler.
         if finding.detector_name == "compiler_version_check":
-            if finding.severity in {Severity.HIGH, Severity.CRITICAL}:
+            if "version_evidence:possible_pragma_range" in finding.evidence:
+                finding.confidence = Confidence.MEDIUM
+            elif finding.severity in {Severity.HIGH, Severity.CRITICAL}:
                 finding.confidence = Confidence.HIGH
             else:
                 finding.confidence = Confidence.LOW

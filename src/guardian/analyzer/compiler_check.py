@@ -8,6 +8,7 @@ targets a version with documented security issues.
 from __future__ import annotations
 
 import re
+from dataclasses import dataclass
 
 from guardian.models import (
     Confidence,
@@ -58,10 +59,10 @@ _RANGED_VULNERABILITIES: list[
         "_uses_nonreentrant",
     ),
     (
-        "Vyper 0.2.15, 0.2.16, and 0.3.0 miscompile storage cleanup during external "
-        "calls: a malicious callee can re-enter the contract before state updates "
-        "land, even when @nonreentrant guards are present. This is the defect class "
-        "exploited in the July 2023 Curve/stableswap incidents.",
+        "Vyper 0.2.15, 0.2.16, and 0.3.0 allocate named reentrancy locks "
+        "incorrectly. Review cross-function lock protection against "
+        "GHSA-5824-cm3x-3c38 (CVE-2023-39363). The source feature "
+        "gate is a coarse exposure check, not proof that all advisory conditions hold.",
         (0, 2, 15),
         (0, 3, 0),
         Severity.CRITICAL,
@@ -71,34 +72,70 @@ _RANGED_VULNERABILITIES: list[
 ]
 
 
-def _parse_version(version_str: str) -> tuple[int, ...] | None:
-    """Extract a (major, minor, patch) tuple from a pragma string.
+Version = tuple[int, int, int]
+_TERM_RE = re.compile(r"(==|!=|>=|<=|~=|>|<|\^|~)?\s*v?(\d+)\.(\d+)\.(\d+)")
 
-    Handles pragmas like ``^0.4.0``, ``>=0.3.10``, ``0.4.1``.
-    Returns *None* if the string cannot be parsed.
+
+def _next_patch(version: Version) -> Version:
+    return version[0], version[1], version[2] + 1
+
+
+@dataclass(frozen=True)
+class _PragmaRange:
+    lower: Version
+    upper: Version | None
+    excluded: frozenset[Version]
+    exact_pin: Version | None
+
+    def intersects(self, lower: Version, upper: Version) -> bool:
+        candidate = max(lower, self.lower)
+        stop = min(upper, self.upper) if self.upper is not None else upper
+        while candidate < stop and candidate in self.excluded:
+            candidate = _next_patch(candidate)
+        return candidate < stop
+
+
+def _parse_pragma_range(source: str) -> _PragmaRange | None:
+    """Resolve supported stable-release pragma conjunctions instead of guessing a version.
+
+    Bounds are inclusive lower/exclusive upper over discrete major.minor.patch
+    releases. Modern Vyper caret syntax is translated to compatible release
+    semantics (next minor upper bound). Unsupported syntax, prerelease/build
+    suffixes, or an empty conjunction report indeterminate rather than trusted.
     """
-    m = re.search(r"(\d+)\.(\d+)\.(\d+)", version_str)
-    if not m:
+    lower: Version = (0, 0, 0)
+    upper: Version | None = None
+    excluded: set[Version] = set()
+    terms = source.split(",")
+    exact_pin: Version | None = None
+    for term in terms:
+        parsed = _TERM_RE.fullmatch(term.strip())
+        if parsed is None:
+            return None
+        op = parsed.group(1) or "=="
+        value: Version = (int(parsed.group(2)), int(parsed.group(3)), int(parsed.group(4)))
+        if op == "!=":
+            excluded.add(value)
+            continue
+        if op in {"==", ">=", ">", "^", "~", "~="}:
+            lower = max(lower, _next_patch(value) if op == ">" else value)
+        if op in {"==", "<=", "<", "^", "~", "~="}:
+            if op == "<":
+                stop = value
+            elif op in {"==", "<="}:
+                stop = _next_patch(value)
+            else:
+                stop = (value[0], value[1] + 1, 0)
+            upper = min(upper, stop) if upper is not None else stop
+        if len(terms) == 1 and op == "==":
+            exact_pin = value
+
+    candidate = lower
+    while candidate in excluded:
+        candidate = _next_patch(candidate)
+    if upper is not None and candidate >= upper:
         return None
-    return int(m.group(1)), int(m.group(2)), int(m.group(3))
-
-
-def _version_lt(version: tuple[int, ...], target_str: str) -> bool:
-    """Return True if *version* is strictly less than the version in *target_str*."""
-    target = _parse_version(target_str)
-    if target is None:
-        return False
-    return version < target
-
-
-def _version_between_inclusive(
-    version: tuple[int, ...],
-    lower: tuple[int, int, int],
-    upper: tuple[int, int, int],
-) -> bool:
-    """Return True when *version* is within [lower, upper] inclusive."""
-    v = tuple(version[:3])
-    return lower <= v <= upper
+    return _PragmaRange(lower, upper, frozenset(excluded), exact_pin)
 
 
 def _find_pragma_source(contract: ContractInfo) -> tuple[int, str]:
@@ -206,7 +243,7 @@ def check_compiler_version(contract: ContractInfo) -> list[DetectorResult]:
         )
         return results
 
-    parsed = _parse_version(contract.pragma_version)
+    parsed = _parse_pragma_range(contract.pragma_version)
     if parsed is None:
         results.append(
             DetectorResult(
@@ -216,22 +253,36 @@ def check_compiler_version(contract: ContractInfo) -> list[DetectorResult]:
                 vulnerability_type=VulnerabilityType.COMPILER_BUG,
                 title="Unparseable version pragma",
                 description=(
-                    f"Could not parse the pragma version string: ``{contract.pragma_version}``."
+                    f"Could not resolve the supported stable version range: ``{contract.pragma_version}``."
                 ),
                 line_number=1,
-                why_flagged="Pragma string could not be parsed to semantic version.",
-                evidence=[f"pragma:{contract.pragma_version}", "line:1"],
-                why_not_suppressed="Version parsing failed before advisory suppression could run.",
+                why_flagged="Pragma constraints are unsupported or have no admitted stable version; advisory exposure is indeterminate.",
+                evidence=[
+                    f"pragma:{contract.pragma_version}",
+                    "version_evidence:indeterminate",
+                    "line:1",
+                ],
+                why_not_suppressed="Version range resolution failed before advisory suppression could run.",
             )
         )
         return results
 
     pragma_lineno, pragma_text = _find_pragma_source(contract)
+    pinned = parsed.exact_pin is not None
+    evidence_kind = "declared_exact_pin" if pinned else "possible_pragma_range"
+    title_prefix = "Vulnerable declared compiler pin" if pinned else "Possible compiler exposure"
+    confidence = Confidence.HIGH if pinned else Confidence.MEDIUM
+    evidence_explanation = (
+        "This is a declared source pin, not verification of the executable or deployed bytecode."
+        if pinned
+        else "The declared range admits an affected stable release; the actual compiler may differ."
+    )
 
     for desc, affected_range, severity, advisory, pattern_check_name in _KNOWN_VULNERABILITIES:
         # ``affected_range`` is always in the form ``<X.Y.Z``.
-        threshold = affected_range.lstrip("<")
-        if _version_lt(parsed, threshold):
+        parts = affected_range.lstrip("<").split(".")
+        threshold = (int(parts[0]), int(parts[1]), int(parts[2]))
+        if parsed.intersects((0, 0, 0), threshold):
             # If a pattern check is specified, only flag if the contract
             # actually uses the affected pattern.
             if pattern_check_name is not None:
@@ -242,21 +293,22 @@ def check_compiler_version(contract: ContractInfo) -> list[DetectorResult]:
                 DetectorResult(
                     detector_name="compiler_version_check",
                     severity=severity,
-                    confidence=Confidence.HIGH,
+                    confidence=confidence,
                     vulnerability_type=VulnerabilityType.COMPILER_BUG,
-                    title=f"Vulnerable compiler version ({advisory})",
-                    description=desc,
+                    title=f"{title_prefix} ({advisory})",
+                    description=f"{desc} {evidence_explanation}",
                     line_number=pragma_lineno,
                     source_snippet=pragma_text or None,
-                    fix_suggestion="# pragma version ^0.4.0",
+                    fix_suggestion="Pin a verified compatible patched compiler and re-test before migrating.",
                     why_flagged=(
-                        f"Pragma version `{contract.pragma_version}` falls in advisory range "
+                        f"Pragma version `{contract.pragma_version}` intersects advisory range "
                         f"`{affected_range}` for {advisory}."
                     ),
                     evidence=[
                         f"advisory:{advisory}",
                         f"affected_range:{affected_range}",
                         f"pragma:{contract.pragma_version}",
+                        f"version_evidence:{evidence_kind}",
                         f"line:{pragma_lineno}",
                     ],
                     why_not_suppressed=(
@@ -268,7 +320,7 @@ def check_compiler_version(contract: ContractInfo) -> list[DetectorResult]:
             )
 
     for desc, vmin, vmax, severity, advisory, pattern_check_name in _RANGED_VULNERABILITIES:
-        if not _version_between_inclusive(parsed, vmin, vmax):
+        if not parsed.intersects(vmin, _next_patch(vmax)):
             continue
         if pattern_check_name is not None:
             check_fn = _PATTERN_CHECKS.get(pattern_check_name)
@@ -278,15 +330,15 @@ def check_compiler_version(contract: ContractInfo) -> list[DetectorResult]:
             DetectorResult(
                 detector_name="compiler_version_check",
                 severity=severity,
-                confidence=Confidence.HIGH,
+                confidence=confidence,
                 vulnerability_type=VulnerabilityType.COMPILER_BUG,
-                title=f"Vulnerable compiler version ({advisory})",
-                description=desc,
+                title=f"{title_prefix} ({advisory})",
+                description=f"{desc} {evidence_explanation}",
                 line_number=pragma_lineno,
                 source_snippet=pragma_text or None,
-                fix_suggestion="# pragma version ^0.4.0",
+                fix_suggestion="Pin a verified compatible patched compiler and re-test before migrating.",
                 why_flagged=(
-                    f"Pragma version `{contract.pragma_version}` falls in affected range "
+                    f"Pragma version `{contract.pragma_version}` intersects affected range "
                     f"`{vmin[0]}.{vmin[1]}.{vmin[2]}..{vmax[0]}.{vmax[1]}.{vmax[2]}` "
                     f"for {advisory}."
                 ),
@@ -294,6 +346,12 @@ def check_compiler_version(contract: ContractInfo) -> list[DetectorResult]:
                     f"advisory:{advisory}",
                     f"affected_range:{vmin[0]}.{vmin[1]}.{vmin[2]}..{vmax[0]}.{vmax[1]}.{vmax[2]}",
                     f"pragma:{contract.pragma_version}",
+                    f"version_evidence:{evidence_kind}",
+                    *(
+                        ["official_advisory:GHSA-5824-cm3x-3c38"]
+                        if advisory == "vyper-2023-07-reentrancy"
+                        else []
+                    ),
                     f"line:{pragma_lineno}",
                 ],
                 why_not_suppressed=(
@@ -338,18 +396,29 @@ def collapse_compiler_findings(findings: list[DetectorResult]) -> list[DetectorR
     evidence = [f"pragma:{pragma}"]
     evidence.extend(f"advisory:{advisory}" for advisory in advisories)
     evidence.extend(f"trigger:{trigger}" for trigger in sorted(set(triggers)))
+    evidence.extend(
+        sorted(
+            {
+                item
+                for finding in findings
+                for item in finding.evidence
+                if item.startswith(("version_evidence:", "affected_range:", "official_advisory:"))
+            }
+        )
+    )
     evidence.append(f"applicable_advisories:{len(findings)}")
     return [
         DetectorResult(
             detector_name="compiler_version_check",
             severity=highest.severity,
-            confidence=min((item.confidence for item in findings), key=list(Confidence).index),
+            confidence=max((item.confidence for item in findings), key=list(Confidence).index),
             vulnerability_type=VulnerabilityType.COMPILER_BUG,
             title=f"Compiler exposure summary ({len(findings)} applicable advisories)",
             description=(
-                f"The declared Vyper version `{pragma}` matches {len(findings)} applicable "
+                f"The declared Vyper version `{pragma}` intersects {len(findings)} applicable "
                 f"compiler advisories: {', '.join(advisories) or 'unversioned advisory'}. "
-                "Applicability is filtered by detected language features where supported."
+                "Applicability is filtered by detected language features where supported. "
+                "This is source-pragma evidence, not verification of the actual compiler or deployed bytecode."
             ),
             line_number=highest.line_number,
             source_snippet=highest.source_snippet,
