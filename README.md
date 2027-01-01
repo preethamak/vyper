@@ -1,13 +1,27 @@
 # Vyper Guard
 
 [![PyPI Downloads](https://static.pepy.tech/personalized-badge/vyper-guard?period=total&units=INTERNATIONAL_SYSTEM&left_color=BLACK&right_color=ORANGE&left_text=downloads)](https://pepy.tech/projects/vyper-guard)
-[![Socket Badge](https://badge.socket.dev/pypi/package/vyper-guard/0.7.0?artifact_id=tar-gz)](https://badge.socket.dev/pypi/package/vyper-guard/0.7.0?artifact_id=tar-gz)
+[![Socket Badge (v0.7.0)](https://badge.socket.dev/pypi/package/vyper-guard/0.7.0?artifact_id=tar-gz)](https://badge.socket.dev/pypi/package/vyper-guard/0.7.0?artifact_id=tar-gz)
 
 **Static security analyzer for Vyper smart contracts.**
 
 Vyper Guard scans .vy sources, runs a focused detector suite, and emits structured security reports for auditors, developers, and security teams. It is designed for fast local analysis with optional compiler-backed semantics and verification workflows.
 
 Website: https://vyper-web.vercel.app
+
+## What's changed for 0.7.1
+
+This reliability patch focuses on results developers can trust, rather than adding detectors.
+
+- Unknown or empty detector selections are rejected instead of silently producing a clean score.
+- Explicit compiler analysis in CI fails when required compiler identity or advisory evidence is
+  unavailable. Source and automatic analysis modes remain supported.
+- Runtime detector failures cannot be hidden by a baseline.
+- Compiler advisories distinguish a declared pin, a range that admits affected versions, and
+  indeterminate coverage. These signals do not establish deployed bytecode identity.
+
+See the [changelog](https://github.com/preethamak/vyper/blob/main/docs/CHANGELOG.md)
+and the [release checklist](https://github.com/preethamak/vyper/blob/main/docs/RELEASE.md).
 
 ## What's new in 0.7.0
 
