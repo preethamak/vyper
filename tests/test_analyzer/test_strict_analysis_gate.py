@@ -112,3 +112,124 @@ def test_crashed_detector_cannot_be_baselined_to_green(monkeypatch):
         report = json.loads(Path("report.json").read_text())
         assert report["failed_detectors"] == [BrokenDetector.NAME]
         assert report["findings"][0]["detector"] == "detector_runtime_failure"
+
+
+@pytest.mark.parametrize("pragma", [">=0.2.12 <0.2.15", "0.2.13b1", "^0.2.12 || ^0.4.0"])
+def test_unresolved_pragma_remains_indeterminate_below_severity_threshold(monkeypatch, pragma):
+    monkeypatch.setattr(
+        "guardian.analyzer.semantic._build_compiler_summary",
+        lambda _: (None, "fixture compiler unavailable"),
+    )
+    _SEMANTIC_CACHE.clear()
+    try:
+        with runner.isolated_filesystem():
+            Path("safe.vy").write_text(SOURCE.replace("0.4.3", pragma))
+            args = [
+                "analyze",
+                "safe.vy",
+                "--detectors",
+                "missing_nonreentrant",
+                "--semantic-mode",
+                "compiler",
+                "--severity-threshold",
+                "CRITICAL",
+                "--format",
+                "json",
+                "--ci",
+            ]
+            result = runner.invoke(app, args)
+            assert result.exit_code == 1
+            report = json.loads(result.output)
+            assert not report["findings"]  # INFO advisory hidden by presentation filter
+            assert report["analysis_context"]["compiler_advisory_status"] == "indeterminate"
+            assert report["analysis_context"]["semantic_compiler_identity_known"] is False
+            args[args.index("compiler")] = "source"
+            assert runner.invoke(app, args).exit_code == 0
+    finally:
+        _SEMANTIC_CACHE.clear()
+
+
+@pytest.mark.parametrize("compiler_version", [None, "unknown"])
+def test_compiler_ast_without_version_identity_cannot_satisfy_required_mode(
+    monkeypatch, compiler_version
+):
+    from guardian.analyzer.semantic import SemanticSummary
+
+    monkeypatch.setattr(
+        "guardian.analyzer.semantic._build_compiler_summary",
+        lambda _: (
+            SemanticSummary({}, False, engine="compiler-python", compiler_version=compiler_version),
+            None,
+        ),
+    )
+    _SEMANTIC_CACHE.clear()
+    try:
+        with runner.isolated_filesystem():
+            Path("safe.vy").write_text(SOURCE)
+            result = runner.invoke(
+                app,
+                [
+                    "analyze",
+                    "safe.vy",
+                    "--detectors",
+                    "missing_nonreentrant",
+                    "--semantic-mode",
+                    "compiler",
+                    "--format",
+                    "json",
+                    "--ci",
+                ],
+            )
+            assert result.exit_code == 1
+            context = json.loads(result.output)["analysis_context"]
+            assert context["semantic_engine"] == "compiler-python"
+            assert context["semantic_compiler_identity_known"] is False
+            assert context["semantic_requirement_met"] is False
+            assert context["analysis_trust"]["level"] == "low"
+    finally:
+        _SEMANTIC_CACHE.clear()
+
+
+@pytest.mark.parametrize("pragma,expected_exit", [("0.4.3", 0), ("==0.4.*", 1)])
+def test_known_compiler_ast_does_not_certify_unsupported_advisory_range(
+    monkeypatch, pragma, expected_exit
+):
+    from guardian.analyzer.semantic import SemanticSummary
+
+    monkeypatch.setattr(
+        "guardian.analyzer.semantic._build_compiler_summary",
+        lambda _: (
+            SemanticSummary({}, False, engine="compiler-python", compiler_version="0.4.3"),
+            None,
+        ),
+    )
+    _SEMANTIC_CACHE.clear()
+    try:
+        with runner.isolated_filesystem():
+            Path("safe.vy").write_text(SOURCE.replace("0.4.3", pragma))
+            result = runner.invoke(
+                app,
+                [
+                    "analyze",
+                    "safe.vy",
+                    "--detectors",
+                    "missing_nonreentrant",
+                    "--semantic-mode",
+                    "compiler",
+                    "--severity-threshold",
+                    "CRITICAL",
+                    "--format",
+                    "json",
+                    "--ci",
+                ],
+            )
+            assert result.exit_code == expected_exit
+            context = json.loads(result.output)["analysis_context"]
+            assert context["semantic_compiler_version"] == "0.4.3"
+            assert context["semantic_compiler_identity_known"] is True
+            assert context["semantic_requirement_met"] is True
+            assert context["compiler_advisory_status"] == (
+                "evaluated_declared_pragma" if expected_exit == 0 else "indeterminate"
+            )
+    finally:
+        _SEMANTIC_CACHE.clear()

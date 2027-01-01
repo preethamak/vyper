@@ -545,6 +545,10 @@ def _analysis_gate_failed(report: AnalysisReport) -> bool:
         report.findings
         or report.failed_detectors
         or report.analysis_context.get("semantic_requirement_met") is False
+        or (
+            report.analysis_context.get("semantic_requested_mode") == "compiler"
+            and report.analysis_context.get("compiler_advisory_status") == "indeterminate"
+        )
     )
 
 

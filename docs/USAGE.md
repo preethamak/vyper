@@ -381,7 +381,8 @@ vyper-guard analyze contract.vy --ci --severity-threshold HIGH
 ```
 
 Explicit compiler mode remains usable for exploratory source fallback, but CI
-will fail if the requested compiler semantics could not be obtained. Automatic
+will fail if the requested compiler semantics and version identity could not be
+obtained, or if source-pragma advisory exposure remains indeterminate. Automatic
 or explicitly source-only mode permits source analysis. Detector execution
 failures fail CI and cannot be suppressed by a baseline. Unknown or empty
 detector selections are invalid configuration (exit 2).

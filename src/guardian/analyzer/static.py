@@ -12,6 +12,7 @@ This is the top-level entry point for analysing a Vyper contract.  It:
 
 from __future__ import annotations
 
+import re
 from collections.abc import Sequence
 from pathlib import Path
 
@@ -105,6 +106,11 @@ class StaticAnalyzer:
         actual_semantic_mode = (
             "compiler" if semantic_summary.engine.startswith("compiler-") else "source"
         )
+        compiler_identity_known = (
+            actual_semantic_mode == "compiler"
+            and re.search(r"(?<!\d)\d+\.\d+\.\d+(?!\d)", semantic_summary.compiler_version or "")
+            is not None
+        )
         if contract.semantic_mode != actual_semantic_mode:
             contract = contract.model_copy(update={"semantic_mode": actual_semantic_mode})
         all_findings: list[DetectorResult] = []
@@ -114,6 +120,14 @@ class StaticAnalyzer:
 
         # 1. Compiler-version check (always runs).
         version_findings = collapse_compiler_findings(check_compiler_version(contract))
+        compiler_advisory_status = (
+            "indeterminate"
+            if not contract.pragma_version
+            or any(
+                "version_evidence:indeterminate" in finding.evidence for finding in version_findings
+            )
+            else "evaluated_declared_pragma"
+        )
         all_findings.extend(version_findings)
         detector_names_run.append("compiler_version_check")
 
@@ -169,6 +183,7 @@ class StaticAnalyzer:
             semantic_summary.engine,
             detector_names_run,
             failed_detectors,
+            compiler_identity_known,
         )
 
         report = AnalysisReport(
@@ -178,12 +193,27 @@ class StaticAnalyzer:
                 "semantic_mode": contract.semantic_mode,
                 "semantic_requested_mode": self._requested_semantic_mode,
                 "semantic_requirement_met": (
-                    self._requested_semantic_mode != "compiler"
-                    or actual_semantic_mode == "compiler"
+                    self._requested_semantic_mode != "compiler" or compiler_identity_known
                 ),
+                "compiler_advisory_status": compiler_advisory_status,
+                "semantic_compiler_identity_known": compiler_identity_known,
                 "semantic_engine": semantic_summary.engine,
-                "semantic_compiler_version": semantic_summary.compiler_version,
-                "semantic_fallback_reason": semantic_summary.fallback_reason,
+                "semantic_compiler_version": (
+                    semantic_summary.compiler_version
+                    if actual_semantic_mode == "compiler"
+                    else None
+                ),
+                "semantic_attempted_compiler_version": (
+                    semantic_summary.compiler_version if actual_semantic_mode == "source" else None
+                ),
+                "semantic_fallback_reason": (
+                    semantic_summary.fallback_reason
+                    or (
+                        "Compiler AST obtained but compiler version identity could not be verified."
+                        if actual_semantic_mode == "compiler" and not compiler_identity_known
+                        else None
+                    )
+                ),
                 "complexity_metrics": complexity.as_dict(),
                 "score_kind": "heuristic_risk_indicator",
                 "analysis_trust": trust,
@@ -295,6 +325,7 @@ def _build_trust_context(
     semantic_engine: str,
     detectors_run: list[str],
     failed_detectors: list[str],
+    compiler_identity_known: bool,
 ) -> dict[str, object]:
     """Describe analysis coverage separately from finding-based risk scoring."""
     maturity_counts = {"supported": 0, "beta": 0, "experimental": 0}
@@ -308,6 +339,8 @@ def _build_trust_context(
     reasons: list[str] = []
     if not compiler_backed:
         reasons.append("Compiler AST semantics were unavailable; source heuristics were used.")
+    if compiler_backed and not compiler_identity_known:
+        reasons.append("Compiler AST version identity was unavailable.")
     if failed_detectors:
         reasons.append(f"{len(failed_detectors)} detector(s) failed at runtime.")
     if maturity_counts["experimental"]:
@@ -315,7 +348,12 @@ def _build_trust_context(
             f"{maturity_counts['experimental']} experimental detector(s) contributed coverage."
         )
 
-    if compiler_backed and not failed_detectors and maturity_counts["experimental"] == 0:
+    if (
+        compiler_backed
+        and compiler_identity_known
+        and not failed_detectors
+        and maturity_counts["experimental"] == 0
+    ):
         level = "high" if maturity_counts["beta"] == 0 else "medium"
     else:
         level = "low"
