@@ -231,5 +231,19 @@ def test_known_compiler_ast_does_not_certify_unsupported_advisory_range(
             assert context["compiler_advisory_status"] == (
                 "evaluated_declared_pragma" if expected_exit == 0 else "indeterminate"
             )
+            trust = context["analysis_trust"]
+            if expected_exit == 1:
+                assert trust["level"] == "low"
+                assert trust["compiler_advisory_status"] == "indeterminate"
+                assert any(
+                    "advisory coverage is indeterminate" in reason
+                    for reason in trust["degradation_reasons"]
+                )
+            else:
+                assert trust["compiler_advisory_status"] == "evaluated_declared_pragma"
+                assert not any(
+                    "advisory coverage is indeterminate" in reason
+                    for reason in trust["degradation_reasons"]
+                )
     finally:
         _SEMANTIC_CACHE.clear()

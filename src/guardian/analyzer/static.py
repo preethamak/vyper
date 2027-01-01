@@ -184,6 +184,7 @@ class StaticAnalyzer:
             detector_names_run,
             failed_detectors,
             compiler_identity_known,
+            compiler_advisory_status,
         )
 
         report = AnalysisReport(
@@ -326,6 +327,7 @@ def _build_trust_context(
     detectors_run: list[str],
     failed_detectors: list[str],
     compiler_identity_known: bool,
+    compiler_advisory_status: str,
 ) -> dict[str, object]:
     """Describe analysis coverage separately from finding-based risk scoring."""
     maturity_counts = {"supported": 0, "beta": 0, "experimental": 0}
@@ -341,6 +343,8 @@ def _build_trust_context(
         reasons.append("Compiler AST semantics were unavailable; source heuristics were used.")
     if compiler_backed and not compiler_identity_known:
         reasons.append("Compiler AST version identity was unavailable.")
+    if compiler_advisory_status == "indeterminate":
+        reasons.append("Compiler advisory coverage is indeterminate for the declared pragma.")
     if failed_detectors:
         reasons.append(f"{len(failed_detectors)} detector(s) failed at runtime.")
     if maturity_counts["experimental"]:
@@ -351,6 +355,7 @@ def _build_trust_context(
     if (
         compiler_backed
         and compiler_identity_known
+        and compiler_advisory_status != "indeterminate"
         and not failed_detectors
         and maturity_counts["experimental"] == 0
     ):
@@ -361,6 +366,7 @@ def _build_trust_context(
     return {
         "level": level,
         "compiler_backed": compiler_backed,
+        "compiler_advisory_status": compiler_advisory_status,
         "detector_maturity": maturity_counts,
         "degradation_reasons": reasons,
         "limitations": [
