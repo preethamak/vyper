@@ -12,6 +12,7 @@ This is the top-level entry point for analysing a Vyper contract.  It:
 
 from __future__ import annotations
 
+import re
 from collections.abc import Sequence
 from pathlib import Path
 
@@ -65,6 +66,7 @@ class StaticAnalyzer:
     ) -> None:
         self._detectors = self._resolve_detectors(enabled_detectors, disabled_detectors)
         self._severity_threshold = severity_threshold
+        self._requested_semantic_mode = semantic_mode.strip().lower()
         self._semantic_mode = self._normalize_semantic_mode(semantic_mode)
 
     # ------------------------------------------------------------------
@@ -104,6 +106,11 @@ class StaticAnalyzer:
         actual_semantic_mode = (
             "compiler" if semantic_summary.engine.startswith("compiler-") else "source"
         )
+        compiler_identity_known = (
+            actual_semantic_mode == "compiler"
+            and re.search(r"(?<!\d)\d+\.\d+\.\d+(?!\d)", semantic_summary.compiler_version or "")
+            is not None
+        )
         if contract.semantic_mode != actual_semantic_mode:
             contract = contract.model_copy(update={"semantic_mode": actual_semantic_mode})
         all_findings: list[DetectorResult] = []
@@ -113,6 +120,14 @@ class StaticAnalyzer:
 
         # 1. Compiler-version check (always runs).
         version_findings = collapse_compiler_findings(check_compiler_version(contract))
+        compiler_advisory_status = (
+            "indeterminate"
+            if not contract.pragma_version
+            or any(
+                "version_evidence:indeterminate" in finding.evidence for finding in version_findings
+            )
+            else "evaluated_declared_pragma"
+        )
         all_findings.extend(version_findings)
         detector_names_run.append("compiler_version_check")
 
@@ -168,6 +183,8 @@ class StaticAnalyzer:
             semantic_summary.engine,
             detector_names_run,
             failed_detectors,
+            compiler_identity_known,
+            compiler_advisory_status,
         )
 
         report = AnalysisReport(
@@ -175,9 +192,29 @@ class StaticAnalyzer:
             vyper_version=contract.pragma_version,
             analysis_context={
                 "semantic_mode": contract.semantic_mode,
+                "semantic_requested_mode": self._requested_semantic_mode,
+                "semantic_requirement_met": (
+                    self._requested_semantic_mode != "compiler" or compiler_identity_known
+                ),
+                "compiler_advisory_status": compiler_advisory_status,
+                "semantic_compiler_identity_known": compiler_identity_known,
                 "semantic_engine": semantic_summary.engine,
-                "semantic_compiler_version": semantic_summary.compiler_version,
-                "semantic_fallback_reason": semantic_summary.fallback_reason,
+                "semantic_compiler_version": (
+                    semantic_summary.compiler_version
+                    if actual_semantic_mode == "compiler"
+                    else None
+                ),
+                "semantic_attempted_compiler_version": (
+                    semantic_summary.compiler_version if actual_semantic_mode == "source" else None
+                ),
+                "semantic_fallback_reason": (
+                    semantic_summary.fallback_reason
+                    or (
+                        "Compiler AST obtained but compiler version identity could not be verified."
+                        if actual_semantic_mode == "compiler" and not compiler_identity_known
+                        else None
+                    )
+                ),
                 "complexity_metrics": complexity.as_dict(),
                 "score_kind": "heuristic_risk_indicator",
                 "analysis_trust": trust,
@@ -203,26 +240,24 @@ class StaticAnalyzer:
     ) -> list[type[BaseDetector]]:
         """Build the final list of detector classes to run."""
         disabled_set = set(disabled)
+        unknown = (set(enabled) - {"all", "recommended"} - DETECTOR_MAP.keys()) | (
+            disabled_set - DETECTOR_MAP.keys()
+        )
+        if unknown:
+            raise ValueError(
+                f"Unknown detector(s): {', '.join(sorted(repr(name) for name in unknown))}"
+            )
         if "all" in enabled:
-            return [d for d in ALL_DETECTORS if d.NAME not in disabled_set]
-
-        expanded = list(enabled)
-        if "recommended" in expanded:
-            expanded = [name for name in expanded if name != "recommended"]
-            expanded.extend(RECOMMENDED_DETECTORS)
-
-        resolved: list[type[BaseDetector]] = []
-        seen: set[str] = set()
-        for name in expanded:
-            if name in seen:
-                continue
-            seen.add(name)
-            if name in disabled_set:
-                continue
-            if name not in DETECTOR_MAP:
-                log.warning("Unknown detector: %s (skipped)", name)
-                continue
-            resolved.append(DETECTOR_MAP[name])
+            expanded = [detector.NAME for detector in ALL_DETECTORS]
+        else:
+            expanded = [name for name in enabled if name != "recommended"]
+            if "recommended" in enabled:
+                expanded.extend(RECOMMENDED_DETECTORS)
+        resolved = [
+            DETECTOR_MAP[name] for name in dict.fromkeys(expanded) if name not in disabled_set
+        ]
+        if not resolved:
+            raise ValueError("No vulnerability detectors selected. Select at least one detector.")
         return resolved
 
     @staticmethod
@@ -236,13 +271,6 @@ class StaticAnalyzer:
             )
         if normalized not in {"source", "compiler"}:
             raise ValueError(f"Unsupported semantic mode: {mode}")
-        if (
-            normalized == "compiler"
-            and check_vyper_available() is None
-            and not discover_compilers()
-        ):
-            log.warning("semantic_mode=compiler requested but vyper is not installed; using source")
-            return "source"
         return normalized
 
 
@@ -298,6 +326,8 @@ def _build_trust_context(
     semantic_engine: str,
     detectors_run: list[str],
     failed_detectors: list[str],
+    compiler_identity_known: bool,
+    compiler_advisory_status: str,
 ) -> dict[str, object]:
     """Describe analysis coverage separately from finding-based risk scoring."""
     maturity_counts = {"supported": 0, "beta": 0, "experimental": 0}
@@ -311,6 +341,10 @@ def _build_trust_context(
     reasons: list[str] = []
     if not compiler_backed:
         reasons.append("Compiler AST semantics were unavailable; source heuristics were used.")
+    if compiler_backed and not compiler_identity_known:
+        reasons.append("Compiler AST version identity was unavailable.")
+    if compiler_advisory_status == "indeterminate":
+        reasons.append("Compiler advisory coverage is indeterminate for the declared pragma.")
     if failed_detectors:
         reasons.append(f"{len(failed_detectors)} detector(s) failed at runtime.")
     if maturity_counts["experimental"]:
@@ -318,7 +352,13 @@ def _build_trust_context(
             f"{maturity_counts['experimental']} experimental detector(s) contributed coverage."
         )
 
-    if compiler_backed and not failed_detectors and maturity_counts["experimental"] == 0:
+    if (
+        compiler_backed
+        and compiler_identity_known
+        and compiler_advisory_status != "indeterminate"
+        and not failed_detectors
+        and maturity_counts["experimental"] == 0
+    ):
         level = "high" if maturity_counts["beta"] == 0 else "medium"
     else:
         level = "low"
@@ -326,6 +366,7 @@ def _build_trust_context(
     return {
         "level": level,
         "compiler_backed": compiler_backed,
+        "compiler_advisory_status": compiler_advisory_status,
         "detector_maturity": maturity_counts,
         "degradation_reasons": reasons,
         "limitations": [

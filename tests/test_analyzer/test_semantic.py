@@ -82,10 +82,19 @@ def payout():
 
 
 def test_forced_compiler_mode_reports_source_when_compiler_unavailable(monkeypatch) -> None:
-    monkeypatch.setattr("guardian.analyzer.static.check_vyper_available", lambda: None)
-    monkeypatch.setattr("guardian.analyzer.static.discover_compilers", lambda: ())
-    report = StaticAnalyzer(semantic_mode="compiler").analyze_source(SOURCE, "sample.vy")
-    assert report.analysis_context["semantic_mode"] == "source"
+    _SEMANTIC_CACHE.clear()
+    monkeypatch.setattr(
+        "guardian.analyzer.semantic._build_compiler_summary",
+        lambda _: (None, "No compatible compiler"),
+    )
+    try:
+        report = StaticAnalyzer(semantic_mode="compiler").analyze_source(SOURCE, "sample.vy")
+        assert report.analysis_context["semantic_mode"] == "source"
+        assert report.analysis_context["semantic_requested_mode"] == "compiler"
+        assert report.analysis_context["semantic_requirement_met"] is False
+        assert report.analysis_context["semantic_fallback_reason"] == "No compatible compiler"
+    finally:
+        _SEMANTIC_CACHE.clear()
 
 
 def test_compiler_cli_backend_extracts_semantics(monkeypatch, tmp_path) -> None:

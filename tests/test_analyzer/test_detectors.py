@@ -613,7 +613,7 @@ class TestStaticAnalyzerEndToEnd:
             def detect(self, contract):
                 raise RuntimeError("boom")
 
-        analyzer = StaticAnalyzer(enabled_detectors=[])
+        analyzer = StaticAnalyzer(enabled_detectors=["missing_nonreentrant"])
         analyzer._detectors = [_BrokenDetector]  # type: ignore[assignment]
 
         source = "# pragma version ^0.4.0\nowner: public(address)\n"

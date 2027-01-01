@@ -14,6 +14,7 @@ import re
 import sys
 import time as _time
 from collections import Counter
+from collections.abc import Sequence
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -486,7 +487,7 @@ def _resolve_analysis_config(
     cfg = load_config(str(config) if config else None)
 
     enabled = ["all"]
-    if detectors:
+    if detectors is not None:
         enabled = [d.strip() for d in detectors.split(",")]
     elif cfg.analysis.enabled_detectors != ["all"]:
         enabled = cfg.analysis.enabled_detectors
@@ -498,12 +499,10 @@ def _resolve_analysis_config(
         console.print(f"[{ERR}]Invalid severity threshold: {threshold_name}[/{ERR}]")
         raise typer.Exit(code=2) from None
 
-    resolved_semantic_mode = (semantic_mode or cfg.analysis.semantic_mode).strip().lower()
-    if resolved_semantic_mode == "auto":
-        import shutil as _shutil
-
-        resolved_semantic_mode = "compiler" if _shutil.which("vyper") is not None else "source"
-    if resolved_semantic_mode not in {"source", "compiler"}:
+    resolved_semantic_mode = (
+        (semantic_mode if semantic_mode is not None else cfg.analysis.semantic_mode).strip().lower()
+    )
+    if resolved_semantic_mode not in {"source", "compiler", "auto"}:
         console.print(
             f"[{ERR}]Invalid semantic mode: {resolved_semantic_mode}. Use auto, source, or compiler.[/{ERR}]"
         )
@@ -519,6 +518,38 @@ def _resolve_analysis_config(
         raise typer.Exit(code=2)
 
     return cfg, enabled, threshold, resolved_semantic_mode, project_graph_enabled, fmt
+
+
+def _build_cli_analyzer(
+    *,
+    enabled_detectors: Sequence[str],
+    disabled_detectors: Sequence[str],
+    severity_threshold: Severity,
+    semantic_mode: str,
+) -> StaticAnalyzer:
+    try:
+        return StaticAnalyzer(
+            enabled_detectors=enabled_detectors,
+            disabled_detectors=disabled_detectors,
+            severity_threshold=severity_threshold,
+            semantic_mode=semantic_mode,
+        )
+    except ValueError as exc:
+        console.print(f"[{ERR}]Invalid analysis configuration: {exc}[/{ERR}]")
+        raise typer.Exit(code=2) from None
+
+
+def _analysis_gate_failed(report: AnalysisReport) -> bool:
+    """Findings and failed required coverage are independent CI blockers."""
+    return bool(
+        report.findings
+        or report.failed_detectors
+        or report.analysis_context.get("semantic_requirement_met") is False
+        or (
+            report.analysis_context.get("semantic_requested_mode") == "compiler"
+            and report.analysis_context.get("compiler_advisory_status") == "indeterminate"
+        )
+    )
 
 
 def _load_baseline_fingerprints(baseline_file: Path | None) -> set[str]:
@@ -946,6 +977,17 @@ def _run_verification_flow(
 
     baseline_fingerprints = _load_baseline_fingerprints(baseline_file) if run_static else set()
 
+    analyzer = (
+        _build_cli_analyzer(
+            enabled_detectors=enabled,
+            disabled_detectors=cfg.analysis.disabled_detectors,
+            severity_threshold=threshold,
+            semantic_mode=resolved_semantic_mode,
+        )
+        if run_static
+        else None
+    )
+
     cwd = file_path if file_path.is_dir() else file_path.parent
     verification = _run_verification_suites(
         cfg=cfg,
@@ -968,12 +1010,7 @@ def _run_verification_flow(
         )
 
     if run_static:
-        analyzer = StaticAnalyzer(
-            enabled_detectors=enabled,
-            disabled_detectors=cfg.analysis.disabled_detectors,
-            severity_threshold=threshold,
-            semantic_mode=resolved_semantic_mode,
-        )
+        assert analyzer is not None
         if file_path.is_dir():
             reports = _analyze_directory_target(
                 target_dir=file_path,
@@ -989,7 +1026,7 @@ def _run_verification_flow(
                 severity_threshold=threshold,
                 verification=verification,
             )
-            static_has_findings = any(report.findings for report in reports)
+            static_has_findings = any(_analysis_gate_failed(report) for report in reports)
         else:
             report, elapsed_ms = _run_single_analysis(
                 file_path=file_path,
@@ -1016,7 +1053,7 @@ def _run_verification_flow(
                 update_baseline=update_baseline,
                 verification=verification,
             )
-            static_has_findings = bool(report.findings)
+            static_has_findings = _analysis_gate_failed(report)
     else:
         if file_path.is_dir():
             elapsed_ms = float(verification_summary.get("duration_ms", 0.0))
@@ -1126,7 +1163,7 @@ def analyze(
     ci: bool = typer.Option(
         False,
         "--ci",
-        help="CI mode — exit with code 1 if findings exceed the severity threshold.",
+        help="CI mode — exit 1 on findings, failed detectors, or unavailable required compiler semantics.",
     ),
     verbose: bool = typer.Option(
         False,
@@ -1214,7 +1251,7 @@ def analyze(
     )
 
     # Run analysis with a progress bar
-    analyzer = StaticAnalyzer(
+    analyzer = _build_cli_analyzer(
         enabled_detectors=enabled,
         disabled_detectors=cfg.analysis.disabled_detectors,
         severity_threshold=threshold,
@@ -1342,7 +1379,7 @@ def analyze(
         raise typer.Exit(code=2)
 
     # CI exit code
-    if ci and report.findings:
+    if ci and _analysis_gate_failed(report):
         raise typer.Exit(code=1)
 
 
@@ -1446,7 +1483,11 @@ def _apply_finding_baseline(report: AnalysisReport, baseline_fingerprints: set[s
     suppressed = 0
     for finding, finding_payload in zip(report.findings, findings_payload, strict=False):
         fp = finding_payload.get("fingerprint") if isinstance(finding_payload, dict) else None
-        if isinstance(fp, str) and fp in baseline_fingerprints:
+        if (
+            finding.detector_name != "detector_runtime_failure"
+            and isinstance(fp, str)
+            and fp in baseline_fingerprints
+        ):
             suppressed += 1
             continue
         kept_findings.append(finding)
@@ -2404,7 +2445,7 @@ def _analyze_directory_target(
             output.parent.mkdir(parents=True, exist_ok=True)
             output.write_text(_json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
 
-    if ci and any(report.findings for report in reports):
+    if ci and any(_analysis_gate_failed(report) for report in reports):
         raise typer.Exit(code=1)
 
     return reports
@@ -3018,7 +3059,9 @@ def flow_view(
     source = load_vyper_source(file_path)
     contract = parse_vyper_source(source, str(file_path))
     cfg = load_config(None)
-    resolved_semantic_mode = (semantic_mode or cfg.analysis.semantic_mode).strip().lower()
+    resolved_semantic_mode = (
+        (semantic_mode if semantic_mode is not None else cfg.analysis.semantic_mode).strip().lower()
+    )
     if resolved_semantic_mode not in {"source", "compiler", "auto"}:
         console.print(
             f"[{ERR}]Invalid semantic mode: {resolved_semantic_mode}. Use source or compiler.[/{ERR}]"
@@ -3310,7 +3353,7 @@ def analyze_address(
         save_abi.write_text(_json.dumps(info.abi, indent=2, ensure_ascii=False), encoding="utf-8")
 
     enabled = ["all"]
-    if detectors:
+    if detectors is not None:
         enabled = [d.strip() for d in detectors.split(",")]
     elif cfg.analysis.enabled_detectors != ["all"]:
         enabled = cfg.analysis.enabled_detectors
@@ -3322,14 +3365,16 @@ def analyze_address(
         console.print(f"[{ERR}]Invalid severity threshold: {threshold_name}[/{ERR}]")
         raise typer.Exit(code=2) from None
 
-    resolved_semantic_mode = (semantic_mode or cfg.analysis.semantic_mode).strip().lower()
+    resolved_semantic_mode = (
+        (semantic_mode if semantic_mode is not None else cfg.analysis.semantic_mode).strip().lower()
+    )
     if resolved_semantic_mode not in {"source", "compiler", "auto"}:
         console.print(
             f"[{ERR}]Invalid semantic mode: {resolved_semantic_mode}. Use source or compiler.[/{ERR}]"
         )
         raise typer.Exit(code=2)
 
-    analyzer = StaticAnalyzer(
+    analyzer = _build_cli_analyzer(
         enabled_detectors=enabled,
         disabled_detectors=cfg.analysis.disabled_detectors,
         severity_threshold=threshold,
@@ -3486,7 +3531,7 @@ def analyze_address(
         if output:
             export_json(report, output)
 
-    if ci and report.findings:
+    if ci and _analysis_gate_failed(report):
         raise typer.Exit(code=1)
 
 

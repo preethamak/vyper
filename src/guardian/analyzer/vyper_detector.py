@@ -2189,7 +2189,7 @@ class MissingSlippageProtectionDetector(BaseDetector):
                 match = _SWAP_CALL_RE.search(code)
                 if not match:
                     continue
-                call_text = code[match.start():]
+                call_text = code[match.start() :]
                 arg_count = _count_top_level_args(call_text)
                 # Stableswap-style calls pass min-out and deadline positionally;
                 # treat >= 5 positional arguments as protected.
