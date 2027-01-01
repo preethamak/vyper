@@ -192,7 +192,9 @@ def classify(value: uint256) -> uint256:
         return value
     return 0
 """
-    report = StaticAnalyzer(enabled_detectors=()).analyze_source(source, "contract.vy")
+    report = StaticAnalyzer(enabled_detectors=("missing_nonreentrant",)).analyze_source(
+        source, "contract.vy"
+    )
     payload = json.loads(export_json(report))
 
     complexity = payload["analysis_context"]["complexity_metrics"]

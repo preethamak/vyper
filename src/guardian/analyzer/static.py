@@ -65,6 +65,7 @@ class StaticAnalyzer:
     ) -> None:
         self._detectors = self._resolve_detectors(enabled_detectors, disabled_detectors)
         self._severity_threshold = severity_threshold
+        self._requested_semantic_mode = semantic_mode.strip().lower()
         self._semantic_mode = self._normalize_semantic_mode(semantic_mode)
 
     # ------------------------------------------------------------------
@@ -175,6 +176,11 @@ class StaticAnalyzer:
             vyper_version=contract.pragma_version,
             analysis_context={
                 "semantic_mode": contract.semantic_mode,
+                "semantic_requested_mode": self._requested_semantic_mode,
+                "semantic_requirement_met": (
+                    self._requested_semantic_mode != "compiler"
+                    or actual_semantic_mode == "compiler"
+                ),
                 "semantic_engine": semantic_summary.engine,
                 "semantic_compiler_version": semantic_summary.compiler_version,
                 "semantic_fallback_reason": semantic_summary.fallback_reason,
@@ -203,26 +209,24 @@ class StaticAnalyzer:
     ) -> list[type[BaseDetector]]:
         """Build the final list of detector classes to run."""
         disabled_set = set(disabled)
+        unknown = (set(enabled) - {"all", "recommended"} - DETECTOR_MAP.keys()) | (
+            disabled_set - DETECTOR_MAP.keys()
+        )
+        if unknown:
+            raise ValueError(
+                f"Unknown detector(s): {', '.join(sorted(repr(name) for name in unknown))}"
+            )
         if "all" in enabled:
-            return [d for d in ALL_DETECTORS if d.NAME not in disabled_set]
-
-        expanded = list(enabled)
-        if "recommended" in expanded:
-            expanded = [name for name in expanded if name != "recommended"]
-            expanded.extend(RECOMMENDED_DETECTORS)
-
-        resolved: list[type[BaseDetector]] = []
-        seen: set[str] = set()
-        for name in expanded:
-            if name in seen:
-                continue
-            seen.add(name)
-            if name in disabled_set:
-                continue
-            if name not in DETECTOR_MAP:
-                log.warning("Unknown detector: %s (skipped)", name)
-                continue
-            resolved.append(DETECTOR_MAP[name])
+            expanded = [detector.NAME for detector in ALL_DETECTORS]
+        else:
+            expanded = [name for name in enabled if name != "recommended"]
+            if "recommended" in enabled:
+                expanded.extend(RECOMMENDED_DETECTORS)
+        resolved = [
+            DETECTOR_MAP[name] for name in dict.fromkeys(expanded) if name not in disabled_set
+        ]
+        if not resolved:
+            raise ValueError("No vulnerability detectors selected. Select at least one detector.")
         return resolved
 
     @staticmethod
@@ -236,13 +240,6 @@ class StaticAnalyzer:
             )
         if normalized not in {"source", "compiler"}:
             raise ValueError(f"Unsupported semantic mode: {mode}")
-        if (
-            normalized == "compiler"
-            and check_vyper_available() is None
-            and not discover_compilers()
-        ):
-            log.warning("semantic_mode=compiler requested but vyper is not installed; using source")
-            return "source"
         return normalized
 
 

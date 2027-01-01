@@ -61,7 +61,8 @@ vyper-guard analyze contract.vy --semantic-mode source
 vyper-guard analyze contract.vy --semantic-mode compiler
 ```
 
-Compiler mode records `semantic_engine`, `semantic_compiler_version`, and
+Compiler mode records `semantic_requested_mode`, `semantic_requirement_met`,
+`semantic_engine`, `semantic_compiler_version`, and
 `semantic_fallback_reason` in `analysis_context`. Vyper Guard first uses an
 importable Vyper package, then a pragma-compatible executable. Configure a
 version registry when a project contains contracts from several compiler eras:
@@ -370,7 +371,7 @@ validation evidence; `experimental` rules remain available through
 ### CI Mode
 
 ```bash
-# Exit code 1 if any findings exist (for CI pipelines)
+# Exit code 1 for findings or failed required analysis (for CI pipelines)
 vyper-guard analyze contract.vy --ci
 
 # CI mode with threshold
@@ -378,6 +379,12 @@ vyper-guard analyze contract.vy --ci --severity-threshold HIGH
 
 # If --severity-threshold is omitted, the default comes from .guardianrc (analysis.severity_threshold)
 ```
+
+Explicit compiler mode remains usable for exploratory source fallback, but CI
+will fail if the requested compiler semantics could not be obtained. Automatic
+or explicitly source-only mode permits source analysis. Detector execution
+failures fail CI and cannot be suppressed by a baseline. Unknown or empty
+detector selections are invalid configuration (exit 2).
 
 ### GitHub Code Scanning (SARIF)
 
@@ -748,5 +755,5 @@ ai_triage:
 | Code | Meaning |
 |------|---------|
 | `0` | Success (no findings, or findings below threshold) |
-| `1` | Findings found (in `--ci` mode) |
+| `1` | Findings or failed required analysis (in `--ci` mode) |
 | `2` | Error (file not found, invalid arguments, analysis failure) |
