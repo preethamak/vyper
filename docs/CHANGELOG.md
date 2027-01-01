@@ -2,6 +2,29 @@
 
 All notable changes to Vyper Guard are documented in this file.
 
+## v0.7.1
+
+### Fixed
+
+- Reject unknown and empty detector selections instead of returning a successful
+  score from the compiler checker alone.
+- CI now fails on detector runtime failure, including attempts to suppress the
+  runtime-failure finding with a baseline.
+- Explicitly required compiler semantics fail CI when the AST engine or version
+  identity cannot be established, or when compiler advisory coverage is
+  indeterminate. Intentional source and automatic modes remain available.
+- Compiler advisory checks evaluate supported pragma bounds and exclusions rather
+  than treating the first version number as an exact compiler. Reports distinguish
+  declared pins from possible exposure and unsupported constraints, preserve that
+  uncertainty in trust/confidence, and reference the official 2023 named-lock advisory.
+- Repair release formatting and synchronize project version metadata and lockfile.
+
+### Scope
+
+- Reliability-only patch; no new detector families or independent audit coverage
+  claims. Existing source-only scanning is retained. See the release checklist
+  for publication verification.
+
 ## 2026-08-26 — v0.7.0
 
 ### Added
